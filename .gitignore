@@ -21,6 +21,9 @@ gbdoctor.log
 # 临时目录
 tmp/
 
+# WorkBuddy 工作日志（内部）
+.workbuddy/
+
 # IDE
 .idea/
 .vscode/
