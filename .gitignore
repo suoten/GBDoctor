@@ -7,6 +7,7 @@ release/
 # 内部文档（不公开：产品规划/内部测试报告等）
 01-GBDoctor-GB28181接入诊断工具-产品规划.md
 GBDoctor生产可用性深度测试报告.md
+GBDoctor-发展路线图与规划.md
 docs-local/
 
 # 宣传视频工具产物（非本项目代码）
