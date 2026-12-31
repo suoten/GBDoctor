@@ -582,6 +582,15 @@ body {
   font-size: 22px;
   font-weight: 700;
 }
+.progress-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.btn-sm {
+  padding: 5px 12px;
+  font-size: 12px;
+}
 .progress-score.pass { color: var(--success); }
 .progress-score.warn { color: var(--warn); }
 .progress-score.fail { color: var(--danger); }

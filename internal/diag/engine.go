@@ -9,10 +9,12 @@
 package diag
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gbdoctor/internal/rules"
@@ -88,37 +90,64 @@ type CheckConfig struct {
 
 // Engine 为体检引擎。
 type Engine struct {
-	role            *sip.DeviceSideRole
-	ruleEngine      *sip.RuleEngine
-	cfg             CheckConfig
-	mu              sync.Mutex
-	rtpReceiver     *sip.RTPReceiver  // RTP 接收器（checkInvite 启动，checkRTP 分析）
+	role        *sip.DeviceSideRole
+	ruleEngine  *sip.RuleEngine
+	cfg         CheckConfig
+	mu          sync.Mutex            // 保护 lastInviteFact/lastInviteSDP/clockFact/rtpReceiver
+	rtpReceiver *sip.RTPReceiver      // RTP 接收器（checkInvite 启动，checkRTP 分析）
 	lastInviteSDP   *sip.SDPInfo      // 点播应答 SDP（供 GB2022 检测复用真实数据）
 	lastInviteFact  *sip.InviteFact
 	clockFact       *sip.ClockFact   // 设备上报告警中的时间偏差（异步收集）
-	catalogChannels []sip.CatalogItem // 目录查询发现的通道列表（PROTO-04：NVR 多通道支持）
+	// 目录通道快照：写少读多（checkCatalog 写一次，selectChannel 高频读），
+	// 用 atomic 快照替代 e.mu，selectChannel 从此无锁——从根源消除
+	// "外层持锁调用 selectChannel" 死锁模式（DEBT-01 根治）。
+	catalogSnap atomic.Pointer[[]sip.CatalogItem]
+	// 体检取消上下文（RunContext 设置，Run 结束清空）。
+	ctx context.Context
 }
 
 // selectChannel 返回点播/控制应使用的通道 ID。
 // NVR/多通道设备的点播、BYE、PTZ 必须发往具体视频通道（20 位编码第 11-13 位
 // 类型码 131/132），全程使用 DeviceID 会返回 400/404（PROTO-04）。
 // 优先选择 Status=ON 的视频通道；无目录数据（单通道设备）时回退设备 ID。
+// 注意：本方法无锁，可在任何位置调用（包括持锁区）。
 func (e *Engine) selectChannel() string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	// 优先在线视频通道
-	for _, item := range e.catalogChannels {
-		if isVideoChannelCode(item.DeviceID) && strings.EqualFold(item.Status, "ON") {
-			return item.DeviceID
+	if snap := e.catalogSnap.Load(); snap != nil {
+		// 优先在线视频通道
+		for _, item := range *snap {
+			if isVideoChannelCode(item.DeviceID) && strings.EqualFold(item.Status, "ON") {
+				return item.DeviceID
+			}
 		}
-	}
-	// 其次任意视频通道
-	for _, item := range e.catalogChannels {
-		if isVideoChannelCode(item.DeviceID) {
-			return item.DeviceID
+		// 其次任意视频通道
+		for _, item := range *snap {
+			if isVideoChannelCode(item.DeviceID) {
+				return item.DeviceID
+			}
 		}
 	}
 	return e.cfg.DeviceID
+}
+
+// canceled 返回体检是否已被取消（context 已贯穿时）。
+func (e *Engine) canceled() bool {
+	if e.ctx == nil {
+		return false
+	}
+	select {
+	case <-e.ctx.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// ctxDone 返回取消信号 channel；未设置 ctx 时返回 nil（select 中该分支永不触发）。
+func (e *Engine) ctxDone() <-chan struct{} {
+	if e.ctx == nil {
+		return nil
+	}
+	return e.ctx.Done()
 }
 
 // isVideoChannelCode 判断 20 位编码是否为视频通道（类型码 131/132）。
@@ -150,14 +179,58 @@ func NewDefaultEngine(role *sip.DeviceSideRole, cfg CheckConfig) (*Engine, error
 	return NewEngine(role, re, cfg), nil
 }
 
-// Run 执行全链路体检（分段推进）。
+// Run 执行全链路体检（分段推进）。兼容旧签名，不可取消。
 func (e *Engine) Run() *ReportData {
+	return e.RunContext(context.Background())
+}
+
+// cancelledStage 返回"体检已被取消"的跳过结果。
+func (e *Engine) cancelledStage(stage CheckStage) *StageResult {
+	return &StageResult{Stage: stage, Skipped: true, Facts: []string{"体检已被用户取消"}}
+}
+
+// runOrSkip 未取消时执行环节函数，已取消则返回跳过结果。
+func (e *Engine) runOrSkip(stage CheckStage, fn func() *StageResult) *StageResult {
+	if e.canceled() {
+		return e.cancelledStage(stage)
+	}
+	return fn()
+}
+
+// sleepInterrupt 可中断睡眠：取消信号到达时提前返回（用于保活观察窗等长等待）。
+func (e *Engine) sleepInterrupt(d time.Duration) {
+	if e.ctx == nil {
+		time.Sleep(d)
+		return
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-e.ctx.Done():
+	}
+}
+
+// RunContext 执行全链路体检（分段推进），支持外部取消。
+// 取消后：当前环节中断、剩余环节跳过并注明原因，结束时发送 BYE 清理会话。
+func (e *Engine) RunContext(ctx context.Context) *ReportData {
+	e.ctx = ctx
+	defer func() { e.ctx = nil }()
+
 	report := &ReportData{
 		ReportID:  fmt.Sprintf("GBD-%s-%04d", time.Now().Format("20060102-150405"), time.Now().UnixNano()%10000),
 		DeviceID:  e.cfg.DeviceID,
 		StartTime: time.Now(),
 	}
 	defer func() {
+		// 体检结束（含取消）时清理点播会话：若点播成功过则发送 BYE 挂断，
+		// 防止取消后设备音频/视频通道被持续占用。重复 BYE 设备会回 481/忽略，无害。
+		e.mu.Lock()
+		inv := e.lastInviteFact
+		e.mu.Unlock()
+		if inv != nil && inv.StatusCode == 200 && e.role != nil {
+			_ = e.role.SendBye(e.cfg.DeviceID, e.selectChannel())
+		}
 		report.EndTime = time.Now()
 		report.TotalDuration = report.EndTime.Sub(report.StartTime)
 		report.Score = calculateScore(report)
@@ -183,7 +256,7 @@ func (e *Engine) Run() *ReportData {
 	defer cancelAlarmSub()
 
 	// 环节 1：注册
-	regResult := e.checkRegister()
+	regResult := e.runOrSkip(StageRegister, e.checkRegister)
 	report.Stages = append(report.Stages, *regResult)
 	report.AllIssues = append(report.AllIssues, regResult.Issues...)
 	if !regResult.Passed {
@@ -199,13 +272,13 @@ func (e *Engine) Run() *ReportData {
 	}
 
 	// 环节 2：保活
-	kaResult := e.checkKeepalive()
+	kaResult := e.runOrSkip(StageKeepalive, e.checkKeepalive)
 	report.Stages = append(report.Stages, *kaResult)
 	report.AllIssues = append(report.AllIssues, kaResult.Issues...)
 
 	// 环节 3：目录
 	if !e.cfg.SkipCatalog {
-		catResult := e.checkCatalog()
+		catResult := e.runOrSkip(StageCatalog, e.checkCatalog)
 		report.Stages = append(report.Stages, *catResult)
 		report.AllIssues = append(report.AllIssues, catResult.Issues...)
 	} else {
@@ -214,13 +287,13 @@ func (e *Engine) Run() *ReportData {
 
 	// 环节 4：点播
 	if !e.cfg.SkipInvite {
-		invResult := e.checkInvite()
+		invResult := e.runOrSkip(StageInvite, e.checkInvite)
 		report.Stages = append(report.Stages, *invResult)
 		report.AllIssues = append(report.AllIssues, invResult.Issues...)
 
 		// 环节 5：RTP 媒体流（依赖点播成功）
 		if invResult.Passed && !e.cfg.SkipRTP {
-			rtpResult := e.checkRTP()
+			rtpResult := e.runOrSkip(StageRTP, e.checkRTP)
 			report.Stages = append(report.Stages, *rtpResult)
 			report.AllIssues = append(report.AllIssues, rtpResult.Issues...)
 		} else {
@@ -233,7 +306,7 @@ func (e *Engine) Run() *ReportData {
 
 	// 环节 6：时钟偏差
 	if !e.cfg.SkipClock {
-		clkResult := e.checkClock()
+		clkResult := e.runOrSkip(StageClock, e.checkClock)
 		report.Stages = append(report.Stages, *clkResult)
 		report.AllIssues = append(report.AllIssues, clkResult.Issues...)
 	} else {
@@ -241,7 +314,7 @@ func (e *Engine) Run() *ReportData {
 	}
 	// 环节 7：设备信息查询（V1.1）
 	if !e.cfg.SkipDeviceInfo {
-		diResult := e.checkDeviceInfo()
+		diResult := e.runOrSkip(StageDeviceInfo, e.checkDeviceInfo)
 		report.Stages = append(report.Stages, *diResult)
 		report.AllIssues = append(report.AllIssues, diResult.Issues...)
 	} else {
@@ -250,7 +323,7 @@ func (e *Engine) Run() *ReportData {
 
 	// 环节 8：PTZ 控制验证（V1.1）
 	if !e.cfg.SkipPTZ {
-		ptzResult := e.checkPTZ()
+		ptzResult := e.runOrSkip(StagePTZ, e.checkPTZ)
 		report.Stages = append(report.Stages, *ptzResult)
 		report.AllIssues = append(report.AllIssues, ptzResult.Issues...)
 	} else {
@@ -259,7 +332,7 @@ func (e *Engine) Run() *ReportData {
 
 	// 环节 9：报警订阅（V1.1）
 	if !e.cfg.SkipAlarm {
-		almResult := e.checkAlarm()
+		almResult := e.runOrSkip(StageAlarm, e.checkAlarm)
 		report.Stages = append(report.Stages, *almResult)
 		report.AllIssues = append(report.AllIssues, almResult.Issues...)
 	} else {
@@ -268,7 +341,7 @@ func (e *Engine) Run() *ReportData {
 
 	// 环节 10：录像检索（V1.1）
 	if !e.cfg.SkipRecord {
-		recResult := e.checkRecord()
+		recResult := e.runOrSkip(StageRecord, e.checkRecord)
 		report.Stages = append(report.Stages, *recResult)
 		report.AllIssues = append(report.AllIssues, recResult.Issues...)
 	} else {
@@ -277,7 +350,7 @@ func (e *Engine) Run() *ReportData {
 
 	// 环节 11：语音对讲（V1.1）
 	if !e.cfg.SkipVoice {
-		voiceResult := e.checkVoice()
+		voiceResult := e.runOrSkip(StageVoice, e.checkVoice)
 		report.Stages = append(report.Stages, *voiceResult)
 		report.AllIssues = append(report.AllIssues, voiceResult.Issues...)
 	} else {
@@ -286,7 +359,7 @@ func (e *Engine) Run() *ReportData {
 
 	// 环节 12：2022 新标检测（V1.2）
 	if !e.cfg.SkipGB2022 {
-		gbResult := e.checkGB2022()
+		gbResult := e.runOrSkip(StageGB2022, e.checkGB2022)
 		report.Stages = append(report.Stages, *gbResult)
 		report.AllIssues = append(report.AllIssues, gbResult.Issues...)
 	} else {
@@ -385,7 +458,7 @@ func (e *Engine) checkKeepalive() *StageResult {
 		}
 		if window > 0 {
 			result.Facts = append(result.Facts, fmt.Sprintf("等待心跳观察窗 %s ...", window))
-			time.Sleep(window)
+			e.sleepInterrupt(window)
 			if s, ok2 := e.role.Session(e.cfg.DeviceID); ok2 {
 				session = s
 			}
@@ -471,9 +544,7 @@ func (e *Engine) checkCatalog() *StageResult {
 			}
 		}
 		// 记录通道列表（PROTO-04）：后续点播/PTZ/录像检索优先使用 131 视频通道
-		e.mu.Lock()
-		e.catalogChannels = fact.Items
-		e.mu.Unlock()
+		e.catalogSnap.Store(&fact.Items)
 
 		result.Facts = append(result.Facts, fmt.Sprintf("目录查询返回 %d 个通道（设备自报 SumNum=%s）", len(fact.Items), fact.SumNum))
 		if e.ruleEngine != nil {
@@ -505,6 +576,10 @@ func (e *Engine) checkCatalog() *StageResult {
 				Advice:   []string{"逐条核对 NVR 上通道的国标编码（20 位、类型码 131/132 等）", "检查 NVR 视频通道共享/目录推送设置", "增大目录分包间隔或检查网络丢包（UDP 信令）"},
 			})
 		}
+	case <-e.ctxDone():
+		result.Passed = false
+		result.Facts = append(result.Facts, "目录查询被用户取消")
+		return e.cancelledStage(StageCatalog)
 	case <-time.After(timeout):
 		result.Passed = false
 		result.Facts = append(result.Facts, fmt.Sprintf("目录查询超时（%s）", timeout))
@@ -671,8 +746,8 @@ func (e *Engine) checkRTP() *StageResult {
 		return result
 	}
 
-	// 等待 RTP 流到达
-	time.Sleep(rtpDuration)
+	// 等待 RTP 流到达（可被取消中断）
+	e.sleepInterrupt(rtpDuration)
 
 	stats := e.rtpReceiver.Stats()
 	if stats == nil || stats.TotalPackets == 0 {
@@ -839,6 +914,10 @@ func (e *Engine) checkDeviceInfo() *StageResult {
 		} else {
 			result.Passed = true
 		}
+	case <-e.ctxDone():
+		result.Passed = false
+		result.Facts = append(result.Facts, "DeviceInfo 查询被用户取消")
+		return e.cancelledStage(StageDeviceInfo)
 	case <-time.After(timeout):
 		result.Passed = false
 		result.Facts = append(result.Facts, fmt.Sprintf("DeviceInfo 查询超时（%s）", timeout))
@@ -1012,6 +1091,10 @@ func (e *Engine) checkRecord() *StageResult {
 		} else {
 			result.Passed = true
 		}
+	case <-e.ctxDone():
+		result.Passed = false
+		result.Facts = append(result.Facts, "录像检索被用户取消")
+		return e.cancelledStage(StageRecord)
 	case <-time.After(timeout):
 		result.Passed = false
 		result.Facts = append(result.Facts, fmt.Sprintf("录像检索超时（%s）", timeout))

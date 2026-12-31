@@ -6,6 +6,7 @@
 
 [![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8)](https://go.dev)
 [![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+[![CI](https://github.com/suoten/GBDoctor/actions/workflows/ci.yml/badge.svg)](https://github.com/suoten/GBDoctor/actions/workflows/ci.yml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)]()
 
 **[中文](#中文文档)** | **[English](#english-documentation)**

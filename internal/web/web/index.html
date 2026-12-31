@@ -663,7 +663,12 @@
         <svg width="18" height="18" style="color:var(--primary)"><use href="#i-microscope"/></svg>
         体检进度
       </h3>
-      <span id="progress-score" class="progress-score"></span>
+      <div class="progress-header-actions">
+        <span id="progress-score" class="progress-score"></span>
+        <button class="btn btn-danger btn-sm" id="btn-cancel-check" onclick="cancelCheck()">
+          <svg width="14" height="14"><use href="#i-stop"/></svg> 停止体检
+        </button>
+      </div>
     </div>
     <div class="stage-progress" id="stage-progress">
       <!-- 动态填充 12 个环节 -->

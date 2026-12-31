@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -33,6 +34,9 @@ type Server struct {
 	reportDir  string                         // 报告持久化目录（GBDOCTOR_REPORT_DIR 或用户数据目录）
 	cameras    map[string]*sip.CameraSideRole // 模拟设备（deviceID → camera）
 	busy       atomic.Bool                    // 异步诊断任务互斥（体检/自检/平台体检/网络诊断同一时刻仅允许一个）
+	taskMu     sync.Mutex                     // 保护 taskCtx/taskCancel
+	taskCtx    context.Context                // 当前体检任务的 context（nil = 无任务）
+	taskCancel context.CancelFunc             // 当前体检任务的取消函数
 }
 
 // NewServer 创建 Web UI 服务器。
@@ -133,6 +137,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/simcam/alarm", s.handleSimCamAlarm)
 	mux.HandleFunc("/api/sessions", s.handleSessions)
 	mux.HandleFunc("/api/check", s.handleCheck)
+	mux.HandleFunc("/api/check/cancel", s.handleCheckCancel)
 	mux.HandleFunc("/api/selftest", s.handleSelftest)
 	mux.HandleFunc("/api/platform", s.handlePlatform)
 	mux.HandleFunc("/api/pcap", s.handlePcap)
@@ -942,9 +947,21 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 异步执行体检
+	// 异步执行体检（带取消支持）
+	ctx, cancel := context.WithCancel(context.Background())
+	s.taskMu.Lock()
+	s.taskCtx = ctx
+	s.taskCancel = cancel
+	s.taskMu.Unlock()
 	go func() {
 		defer func() {
+			s.taskMu.Lock()
+			if s.taskCtx == ctx {
+				s.taskCtx = nil
+				s.taskCancel = nil
+			}
+			s.taskMu.Unlock()
+			cancel()
 			s.busy.Store(false)
 			if p := recover(); p != nil {
 				s.hub.BroadcastLog("error", fmt.Sprintf("体检流程内部错误: %v", p))
@@ -966,7 +983,7 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 			SkipGB2022:     req.SkipGB2022,
 		})
 
-		reportData := engine.Run()
+		reportData := engine.RunContext(ctx)
 
 		// 推送每个环节结果
 		for _, stage := range reportData.Stages {
@@ -976,8 +993,12 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 		// 保存报告（内存索引 + 磁盘持久化）
 		s.saveReport(reportData)
 
-		s.hub.BroadcastLog("info", fmt.Sprintf("📊 体检完成: 得分 %d/100, 问题 %d 个, 证据 %d 条",
-			reportData.Score, len(reportData.AllIssues), reportData.EvidenceCount))
+		if ctx.Err() != nil {
+			s.hub.BroadcastLog("warn", fmt.Sprintf("体检已取消: 设备 %s", req.DeviceID))
+		} else {
+			s.hub.BroadcastLog("info", fmt.Sprintf("📊 体检完成: 得分 %d/100, 问题 %d 个, 证据 %d 条",
+				reportData.Score, len(reportData.AllIssues), reportData.EvidenceCount))
+		}
 		s.hub.BroadcastDone(reportData.Score, reportData.Passed, reportData.ReportID, len(reportData.AllIssues))
 		s.hub.BroadcastStatus("idle", nil)
 	}()
@@ -988,6 +1009,26 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSelftest 本机回环自检。
+// handleCheckCancel 取消当前运行中的体检任务（POST /api/check/cancel）。
+// 通过 context 取消 Engine.RunContext：当前环节中断、剩余环节跳过，
+// 结束时自动发送 BYE 清理点播会话。
+func (s *Server) handleCheckCancel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		jsonError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	s.taskMu.Lock()
+	cancel := s.taskCancel
+	s.taskMu.Unlock()
+	if cancel == nil {
+		jsonError(w, http.StatusConflict, "当前没有运行中的体检任务")
+		return
+	}
+	cancel()
+	s.hub.BroadcastLog("info", "收到取消请求，正在中断体检…")
+	jsonResponse(w, http.StatusOK, map[string]string{"status": "cancelling"})
+}
+
 func (s *Server) handleSelftest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		jsonError(w, http.StatusMethodNotAllowed, "仅支持 POST")

@@ -587,6 +587,16 @@ function showProgressPanel() {
   document.getElementById('progress-panel').classList.remove('hidden');
 }
 
+// 停止体检：调用取消端点，Engine 在当前环节中断并发 BYE 清理会话
+async function cancelCheck() {
+  try {
+    await apiCall('/api/check/cancel', 'POST');
+    addLog('warn', '停止体检请求已发送…');
+  } catch (e) {
+    addLog('error', '停止失败: ' + e.message);
+  }
+}
+
 function initStageProgress() {
   const container = document.getElementById('stage-progress');
   container.innerHTML = STAGES.map(s => `

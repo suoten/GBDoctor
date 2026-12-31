@@ -39,8 +39,9 @@ jobs:
         # PowerShell 语法仅适用于 windows；linux 下用 bash
         if: runner.os == 'Windows'
 
-      - name: Unit tests (Linux)
-        run: go test -timeout 300s $(go list ./... | grep -v e2etest)
+      - name: Unit tests (Linux, race detector)
+        # race detector 需要 cgo，GitHub ubuntu runner 自带 gcc；Windows 本机跑普通测试
+        run: go test -race -timeout 600s $(go list ./... | grep -v e2etest)
         shell: bash
         if: runner.os == 'Linux'
 
