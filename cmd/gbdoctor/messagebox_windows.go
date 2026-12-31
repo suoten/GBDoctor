@@ -21,3 +21,8 @@ func messageBoxW(text string) {
 	// MB_OK=0, MB_ICONERROR=0x10, MB_SETFOREGROUND=0x10000, MB_TOPMOST=0x40000
 	procMessageBoxW.Call(0, uintptr(unsafe.Pointer(textPtr)), uintptr(unsafe.Pointer(titlePtr)), 0x00010010)
 }
+
+// alertBox Windows 实现弹原生消息框
+func alertBox(msg string) {
+	messageBoxW(msg)
+}

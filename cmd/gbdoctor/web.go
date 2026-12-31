@@ -208,14 +208,3 @@ func logFilePath() string {
 	}
 	return filepath.Join(filepath.Dir(exePath), "gbdoctor.log")
 }
-
-// alertBox 在 Windows 上弹出原生消息框（直接调用 MessageBoxW，
-// 不再依赖 PowerShell 子进程，避免特殊字符注入与启动延迟），
-// 其他平台输出到 stderr。
-func alertBox(msg string) {
-	if runtime.GOOS == "windows" {
-		messageBoxW(msg)
-	} else {
-		fmt.Fprintf(os.Stderr, "错误: %s\n", msg)
-	}
-}
