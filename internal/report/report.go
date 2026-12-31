@@ -66,9 +66,22 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica N
 .footer a{color:#1a237e;text-decoration:none}
 .summary{padding:16px 32px;background:#f9f9f9;border-bottom:1px solid #e0e0e0;font-size:13px;color:#444}
 .summary span{margin-right:16px}
+.export-bar{max-width:800px;margin:0 auto 12px;display:flex;justify-content:flex-end;gap:8px}
+.export-bar button{padding:8px 16px;border:1px solid #ccc;border-radius:6px;background:#fff;font-size:13px;cursor:pointer}
+.export-bar button:hover{background:#f0f0f0}
+@media print{
+  body{background:#fff;padding:0}
+  .report{max-width:none;box-shadow:none;border-radius:0}
+  .export-bar{display:none}
+  .issue{page-break-inside:avoid}
+  .header{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+}
 </style>
 </head>
 <body>
+<div class="export-bar">
+  <button onclick="window.print()">🖨 导出 PDF / 打印</button>
+</div>
 <div class="report">
   <div class="header">
     <h1>GBDoctor 诊断报告 {{.ReportID}}</h1>
@@ -290,9 +303,15 @@ body{font-family:sans-serif;background:#f5f5f5;padding:20px}
 .score-comparison .before{color:#c62828}
 .score-comparison .after{color:#2e7d32}
 .score-comparison .arrow{margin:0 16px;color:#999}
+.export-bar{max-width:1100px;margin:0 auto 12px;display:flex;justify-content:flex-end}
+.export-bar button{padding:8px 16px;border:1px solid #ccc;border-radius:6px;background:#fff;font-size:13px;cursor:pointer}
+@media print{.export-bar{display:none}.diff-col{page-break-inside:avoid}}
 </style>
 </head>
 <body>
+<div class="export-bar">
+  <button onclick="window.print()">🖨 导出 PDF / 打印</button>
+</div>
 <div class="diff-container">
   <div class="diff-header">
     <h1>GBDoctor 对比报告</h1>
@@ -377,9 +396,15 @@ body{font-family:sans-serif;background:#f5f5f5;padding:20px}
 .device-item .score.pass{color:#2e7d32}
 .device-item .issues{font-size:12px;color:#888;margin-top:4px}
 .footer{padding:16px 32px;background:#fafafa;text-align:center;font-size:12px;color:#999}
+.export-bar{max-width:1100px;margin:0 auto 12px;display:flex;justify-content:flex-end}
+.export-bar button{padding:8px 16px;border:1px solid #ccc;border-radius:6px;background:#fff;font-size:13px;cursor:pointer}
+@media print{.export-bar{display:none}.device-list .device-row{page-break-inside:avoid}}
 </style>
 </head>
 <body>
+<div class="export-bar">
+  <button onclick="window.print()">🖨 导出 PDF / 打印</button>
+</div>
 <div class="batch-report">
   <div class="batch-header">
     <h1>GBDoctor 批量体检报告 %s</h1>

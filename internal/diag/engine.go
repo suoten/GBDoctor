@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"gbdoctor/internal/ps"
 	"gbdoctor/internal/rules"
 	"gbdoctor/internal/sip"
 )
@@ -102,6 +103,8 @@ type Engine struct {
 	// 用 atomic 快照替代 e.mu，selectChannel 从此无锁——从根源消除
 	// "外层持锁调用 selectChannel" 死锁模式（DEBT-01 根治）。
 	catalogSnap atomic.Pointer[[]sip.CatalogItem]
+	// PS 媒体流分析器（阶段二画质诊断）：checkInvite 采集，checkRTP 报告
+	mediaAnalyzer ps.MediaAnalyzer
 	// 体检取消上下文（RunContext 设置，Run 结束清空）。
 	ctx context.Context
 }
@@ -629,6 +632,12 @@ func (e *Engine) checkInvite() *StageResult {
 	mediaPort := e.rtpReceiver.LocalPort()
 	result.Facts = append(result.Facts, fmt.Sprintf("RTP 接收器已启动，监听端口 %d", mediaPort))
 
+	// PS 流解析（阶段二画质诊断）：接收到的每个 RTP 包喂给媒体分析器，
+	// 供 checkRTP 输出流类型/I 帧统计，支撑黑屏/花屏定位
+	e.rtpReceiver.OnPacket(func(pkt *sip.RTPPacket) {
+		e.mediaAnalyzer.AnalyzeRTP(pkt.Payload, pkt.Timestamp)
+	})
+
 	// 点播目标通道（PROTO-04）：NVR 优先使用目录发现的 131 视频通道
 	channelID := e.selectChannel()
 	if channelID != e.cfg.DeviceID {
@@ -773,6 +782,52 @@ func (e *Engine) checkRTP() *StageResult {
 	// 规则引擎匹配
 	if e.ruleEngine != nil {
 		result.Issues = append(result.Issues, e.ruleEngine.EvaluateRTP(analysis)...)
+	}
+
+	// PS 流解析（画质诊断）：从 RTP 载荷提取流类型与关键帧统计，
+	// 定位"有流但黑屏/花屏/卡顿"类问题
+	psReport := e.mediaAnalyzer.Report()
+	if psReport.VideoCodec != "" {
+		result.Facts = append(result.Facts, fmt.Sprintf("媒体编码: 视频=%s", psReport.VideoCodec))
+	}
+	if psReport.AudioCodec != "" {
+		result.Facts = append(result.Facts, fmt.Sprintf("音频=%s", psReport.AudioCodec))
+	}
+	if psReport.HasMeaningfulVideo() && psReport.HasVideo {
+		if psReport.IFrames == 0 {
+			result.Passed = false
+			result.Facts = append(result.Facts, fmt.Sprintf("采集窗口内 %d 包中未检出任何 I 帧（IDR）", psReport.PacketsAnalyzed))
+			result.Issues = append(result.Issues, sip.Issue{
+				RuleID:   "VID-001-NO-IFRAME",
+				Category: sip.StageRTP,
+				Severity: sip.SeverityWarning,
+				Title:    "未检出关键帧（I 帧），疑似黑屏或编码异常",
+				Explain:  fmt.Sprintf("收到 %d 个 RTP 包且能解析出 %s 流，但未检出任何 I 帧（IDR）。播放端必须收到 I 帧才能起播渲染，无 I 帧表现为黑屏或一直缓冲。", psReport.PacketsAnalyzed, psReport.VideoCodec),
+				Advice:   []string{"用播放器直接拉流确认画面", "检查设备编码参数（GOP 过大或编码异常）", "确认设备未关闭视频输出通道"},
+			})
+		} else {
+			result.Facts = append(result.Facts, fmt.Sprintf("检出 %d 个 I 帧（IDR），最大间隔 %.1f 秒", psReport.IFrames, psReport.MaxIFrameGapSec))
+			if psReport.MaxIFrameGapSec > 10 {
+				result.Issues = append(result.Issues, sip.Issue{
+					RuleID:   "VID-002-IFRAME-GAP",
+					Category: sip.StageRTP,
+					Severity: sip.SeverityWarning,
+					Title:    fmt.Sprintf("I 帧间隔过大（%.1f 秒），画面卡顿/起播慢", psReport.MaxIFrameGapSec),
+					Explain:  fmt.Sprintf("相邻 I 帧最大间隔 %.1f 秒。GOP 过大导致起播等待长、拖动卡顿、丢包后画面长时间花屏。国标常见 GOP 为 2-4 秒。", psReport.MaxIFrameGapSec),
+					Advice:   []string{"调小设备 GOP/关键帧间隔配置", "确认网络无突发丢包掩盖了正常 I 帧节奏"},
+				})
+			}
+		}
+	} else if psReport.HasMeaningfulVideo() && psReport.VideoCodec == "" {
+		result.Facts = append(result.Facts, "RTP 载荷中未识别到 PS 流（未找到 PS Pack/PSM 结构），可能为裸 ES 或非国标封装")
+		result.Issues = append(result.Issues, sip.Issue{
+			RuleID:   "VID-003-NOT-PS",
+			Category: sip.StageRTP,
+			Severity: sip.SeverityAdvice,
+			Title:    "RTP 载荷未识别出 PS 流结构",
+			Explain:  "RTP 包数量与码率正常，但载荷中未发现 MPEG-PS 的 Pack 头（00 00 01 BA）或流映射表（PSM）。部分设备使用裸 ES 或私有封装，解码器需适配。",
+			Advice:   []string{"用 Wireshark 检查 RTP 载荷首字节是否为 00 00 01 BA", "确认设备封装类型（PS/裸流）并在播放端适配"},
+		})
 	}
 
 	// 判定通过条件（收紧：仅收到少量包或码率异常低的流不能算“媒体流正常”）

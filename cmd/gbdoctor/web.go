@@ -37,6 +37,8 @@ func cmdWeb(args []string) {
 		}
 	}
 	openBrowser := true
+	tlsCert := ""
+	tlsKey := ""
 
 	// 简单 flag 解析
 	for i := 0; i < len(args); i++ {
@@ -53,6 +55,16 @@ func cmdWeb(args []string) {
 				host = args[i+1]
 				i++
 			}
+		case args[i] == "-tls-cert" || args[i] == "--tls-cert":
+			if i+1 < len(args) {
+				tlsCert = args[i+1]
+				i++
+			}
+		case args[i] == "-tls-key" || args[i] == "--tls-key":
+			if i+1 < len(args) {
+				tlsKey = args[i+1]
+				i++
+			}
 		case args[i] == "-no-open" || args[i] == "--no-open":
 			openBrowser = false
 		case args[i] == "-help" || args[i] == "--help" || args[i] == "-h":
@@ -61,15 +73,18 @@ func cmdWeb(args []string) {
 启动 Web UI 服务器（含诊断 API + 实时 WebSocket 推送）。
 
 Flags:
-  -host string  监听地址（默认 127.0.0.1；服务器/Docker 部署请传 0.0.0.0）
-  -port int     HTTP 端口（默认 8080）
-  -no-open      不自动打开浏览器
+  -host string      监听地址（默认 127.0.0.1；服务器/Docker 部署请传 0.0.0.0）
+  -port int         HTTP 端口（默认 8080）
+  -tls-cert string  TLS 证书文件（配合 -tls-key 启用 HTTPS）
+  -tls-key string   TLS 私钥文件
+  -no-open          不自动打开浏览器
 
 Environment:
   GBDOCTOR_WEB_HOST    监听地址（-host 未指定时生效）
   GBDOCTOR_WEB_PORT    HTTP 端口（-port 未指定时生效）
   GBDOCTOR_WEB_TOKEN   访问令牌（设置后所有 API/WS 请求需携带 X-GBDoctor-Token）
-  GBDOCTOR_REPORT_DIR  体检报告持久化目录`)
+  GBDOCTOR_REPORT_DIR  体检报告持久化目录
+  GBDOCTOR_RULES_DIR   用户自定义规则目录（*.yaml，追加合并到内置规则）`)
 			return
 		}
 	}
@@ -110,7 +125,11 @@ Environment:
 	}
 
 	server := web.NewServer(version)
-	url := fmt.Sprintf("http://%s:%d", hostForDisplay(host), port)
+	scheme := "http"
+	if tlsCert != "" && tlsKey != "" {
+		scheme = "https"
+	}
+	url := fmt.Sprintf("%s://%s:%d", scheme, hostForDisplay(host), port)
 
 	logf("GBDoctor Web UI %s", version)
 	logf("地址: %s", url)
@@ -124,7 +143,13 @@ Environment:
 		}()
 	}
 
-	if err := server.Start(addr); err != nil {
+	var err error
+	if scheme == "https" {
+		err = server.StartTLS(addr, tlsCert, tlsKey)
+	} else {
+		err = server.Start(addr)
+	}
+	if err != nil {
 		msg := fmt.Sprintf("Web 服务器启动失败: %v", err)
 		logf("错误: %s", msg)
 		alertBox(msg)

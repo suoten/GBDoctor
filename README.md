@@ -30,8 +30,10 @@ GBDoctor 是 GB/T 28181 接入链路的「全科体检医生」：同时扮演**
 | **模拟摄像头** | GBDoctor 模拟一台摄像头，注册到你的真实上级平台，验证平台是否合规 |
 | **本机自检** | 本机回环自测，模拟平台 ↔ 模拟设备全链路验证，不依赖任何外部设备 |
 | **抓包分析** | 内置零依赖抓包（无需 libpcap 驱动），自动捕获 SIP/RTP 报文并导出 pcap |
+| **画质诊断** | PS 流解析：识别视频/音频编码（H.264/H.265/G.711 等）、I 帧统计，定位黑屏、花屏、卡顿 |
+| **体检可取消** | 一键停止进行中的体检，自动挂断会话，不再干等全程 |
 | **网络诊断** | 检测目标 IP 的 SIP 端口可达性、RTP 端口范围、NAT 类型、防火墙拦截 |
-| **历史报告** | 所有体检报告自动保存，可随时查看、转发 |
+| **历史报告** | 所有体检报告自动保存，可随时查看、对比修复前后、导出 PDF |
 
 ### 体检环节（12 项全链路检测）
 
@@ -246,10 +248,13 @@ gbdoctor version               # 版本号
 ```bash
 gbdoctor web -port 8080        # 指定 Web 端口
 gbdoctor web -no-open          # 不自动打开浏览器
+gbdoctor web -tls-cert c.pem -tls-key c.key   # 启用 HTTPS
 gbdoctor sipsim -port 5060     # 指定 SIP 端口
 gbdoctor sipsim -tcp           # 同时监听 TCP
 gbdoctor check -device-id 34020000001320000001  # 指定设备
 ```
+
+用户自定义规则：将 `*.yaml` 规则文件放入 `UserConfigDir/GBDoctor/rules/`（或设置 `GBDOCTOR_RULES_DIR`），启动时自动追加合并到内置规则，同 `rule_id` 覆盖内置定义。
 
 ### 项目结构
 
@@ -289,7 +294,7 @@ GBDoctor/
 - **纯 Go 单二进制**：零 CGO 依赖，交叉编译即走，几 MB 大小
 - **go:embed 内嵌前端**：HTML/CSS/JS 全部内嵌进二进制，无外部文件依赖
 - **内置零依赖抓包**：不需要 libpcap/WinPcap 驱动，内存捕获 + libpcap 格式导出
-- **声明式规则库**：53+ 条规则（YAML），与代码解耦，可持续沉淀
+- **声明式规则库**：56 条规则（YAML），与代码解耦，可持续沉淀
 - **分段推进引擎**：注册通了才测目录，目录通了才测点播——自动告诉你断在第几环
 - **证据链**：每个问题附原始报文 + 时间戳 + SHA-256 指纹
 
@@ -544,7 +549,7 @@ gbdoctor check -device-id 34020000001320000001  # Specify device
 - **Pure Go single binary**: Zero CGO dependency, cross-compile anywhere, a few MB
 - **go:embed frontend**: HTML/CSS/JS all embedded in binary, no external file dependencies
 - **Built-in zero-dependency capture**: No libpcap/WinPcap driver, in-memory capture + libpcap format export
-- **Declarative rule engine**: 53+ rules (YAML), decoupled from code, continuously growing
+- **Declarative rule engine**: 56 rules (YAML), decoupled from code, continuously growing
 - **Stage-by-stage engine**: Register passes → test catalog; catalog passes → test invite — tells you exactly which stage fails
 - **Evidence chain**: Each issue includes raw packet + timestamp + SHA-256 fingerprint
 

@@ -692,7 +692,10 @@ async function loadReports() {
 
     // 同步填充报告对比下拉框（ARCH-03）
     fillDiffSelectors(data);
-  } catch (e) {
+
+    // 分数趋势视图：按时间顺序绘制历次报告得分折线
+    renderScoreTrend(data);
+} catch (e) {
     console.error('报告列表加载失败', e);
   }
 }
@@ -975,4 +978,61 @@ function runReportDiff() {
     return;
   }
   window.open(`/api/reports/diff?before=${encodeURIComponent(before.value)}&after=${encodeURIComponent(after.value)}${reportTokenQuery() ? '&' + reportTokenQuery().slice(1) : ''}`, '_blank', 'noopener');
+}
+
+// ===== 分数趋势视图（同设备历次报告得分折线） =====
+function renderScoreTrend(data) {
+  const container = document.getElementById('score-trend');
+  if (!container) return;
+
+  if (!data || data.length < 2) {
+    container.classList.add('hidden');
+    return;
+  }
+
+  // 同一设备按时间排序的分数序列（按 device_id 分组，取设备数最多的组）
+  const byDevice = {};
+  data.forEach(r => {
+    (byDevice[r.device_id] = byDevice[r.device_id] || []).push(r);
+  });
+  let bestDev = null, bestList = [];
+  for (const dev in byDevice) {
+    if (byDevice[dev].length > bestList.length) { bestDev = dev; bestList = byDevice[dev]; }
+  }
+  if (!bestDev || bestList.length < 2) {
+    container.classList.add('hidden');
+    return;
+  }
+
+  const sorted = bestList.slice().sort((a, b) => String(a.start_time).localeCompare(String(b.start_time)));
+  const scores = sorted.map(r => Number(r.score) || 0);
+  const W = 560, H = 120, PAD = 24;
+  const step = (W - PAD * 2) / (scores.length - 1);
+  const y = s => H - PAD - (s / 100) * (H - PAD * 2);
+  let path = '';
+  scores.forEach((s, i) => {
+    const x = PAD + i * step;
+    path += (i === 0 ? 'M' : 'L') + x.toFixed(1) + ' ' + y(s).toFixed(1) + ' ';
+  });
+  const dots = scores.map((s, i) => {
+    const x = PAD + i * step;
+    const color = s >= 80 ? 'var(--success)' : (s >= 60 ? 'var(--warn)' : 'var(--danger)');
+    const time = sorted[i].start_time || '';
+    return `<circle cx="${x.toFixed(1)}" cy="${y(s).toFixed(1)}" r="3" fill="${color}"><title>${escapeHtml(time)} · ${s}分</title></circle>`;
+  }).join('');
+
+  container.innerHTML = `
+    <div class="card-header">
+      <svg class="card-icon" style="color:var(--primary)"><use href="#i-heart-pulse"/></svg>
+      <h3>分数趋势（设备 ${escapeHtml(bestDev)} · ${scores.length} 次）</h3>
+    </div>
+    <svg viewBox="0 0 ${W} ${H}" width="100%" style="max-height:130px">
+      <line x1="${PAD}" y1="${H - PAD}" x2="${W - PAD}" y2="${H - PAD}" stroke="var(--gray-light)"/>
+      <line x1="${PAD}" y1="${PAD}" x2="${PAD}" y2="${H - PAD}" stroke="var(--gray-light)"/>
+      <path d="${path}" fill="none" stroke="var(--primary)" stroke-width="2"/>
+      ${dots}
+    </svg>
+    <p class="empty-hint"> hover 圆点查看每次得分与时间 </p>
+  `;
+  container.classList.remove('hidden');
 }

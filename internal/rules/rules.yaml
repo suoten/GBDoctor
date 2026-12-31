@@ -861,3 +861,49 @@
   advice:
     - "确认平台支持设备使用的编码格式"
     - "如不确定，使用 H.264 + G.711 兼容性最好"
+
+- rule_id: VID-001-NO-IFRAME
+  category: rtp
+  severity: warning
+  trigger:
+    condition: "no_iframe"
+  title: "未检出关键帧（I 帧），疑似黑屏或编码异常"
+  evidence:
+    - "RTP 载荷 PS/PES 解析与 IDR 检测统计"
+  explain: >
+    收到 RTP 包且可解析出视频流，但未检出任何 I 帧（IDR）。
+    播放端必须收到 I 帧才能起播渲染，无 I 帧表现为黑屏或一直缓冲。
+  advice:
+    - "用播放器直接拉流确认画面"
+    - "检查设备编码参数（GOP 过大或编码异常）"
+    - "确认设备未关闭视频输出通道"
+
+- rule_id: VID-002-IFRAME-GAP
+  category: rtp
+  severity: warning
+  trigger:
+    condition: "iframe_gap"
+  title: "I 帧间隔过大，画面卡顿/起播慢"
+  evidence:
+    - "相邻 I 帧的 RTP 时间戳间隔统计"
+  explain: >
+    相邻 I 帧最大间隔超过 10 秒。GOP 过大导致起播等待长、拖动卡顿、
+    丢包后画面长时间花屏。国标常见 GOP 为 2-4 秒。
+  advice:
+    - "调小设备 GOP/关键帧间隔配置"
+    - "确认网络无突发丢包掩盖了正常 I 帧节奏"
+
+- rule_id: VID-003-NOT-PS
+  category: rtp
+  severity: advice
+  trigger:
+    condition: "not_ps"
+  title: "RTP 载荷未识别出 PS 流结构"
+  evidence:
+    - "RTP 载荷字节特征扫描"
+  explain: >
+    RTP 包数量与码率正常，但载荷中未发现 MPEG-PS 的 Pack 头
+    （00 00 01 BA）或流映射表（PSM）。部分设备使用裸 ES 或私有封装。
+  advice:
+    - "用 Wireshark 检查 RTP 载荷首字节是否为 00 00 01 BA"
+    - "确认设备封装类型（PS/裸流）并在播放端适配"

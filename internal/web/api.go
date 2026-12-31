@@ -228,6 +228,21 @@ func (s *Server) Start(addr string) error {
 	return srv.ListenAndServe()
 }
 
+// StartTLS 以 HTTPS 启动（内网自签或正式证书均可）。
+// 证书/私钥路径来自 -tls-cert/-tls-key 参数。
+func (s *Server) StartTLS(addr, certFile, keyFile string) error {
+	_ = os.MkdirAll(s.reportDir, 0755)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           s.Routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       120 * time.Second, // 允许 50MB pcap 上传
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+	return srv.ListenAndServeTLS(certFile, keyFile)
+}
+
 // ============ API 处理器 ============
 
 // handleStatus 返回服务器状态。
