@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Unit tests
+        # e2etest 为真实链路端到端测试，本地/发布前运行，CI 中跳过以保证速度
+        run: go test -timeout 300s $(go list ./... | Where-Object { $_ -notmatch 'e2etest' })
+        shell: pwsh
+        # PowerShell 语法仅适用于 windows；linux 下用 bash
+        if: runner.os == 'Windows'
+
+      - name: Unit tests (Linux)
+        run: go test -timeout 300s $(go list ./... | grep -v e2etest)
+        shell: bash
+        if: runner.os == 'Linux'
+
+      - name: Build (Linux, web mode)
+        if: runner.os == 'Linux'
+        run: CGO_ENABLED=0 go build -trimpath -o gbdoctor-ci ./cmd/gbdoctor/
+
+      - name: Build (Windows, desktop)
+        if: runner.os == 'Windows'
+        run: go build -tags production -trimpath -o gbdoctor-ci.exe ./cmd/gbdoctor/
+
+  lint:
+    name: Vet only (fast feedback)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go vet ./...
