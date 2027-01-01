@@ -41,9 +41,26 @@ jobs:
 
       - name: Unit tests (Linux, race detector)
         # race detector 需要 cgo，GitHub ubuntu runner 自带 gcc；Windows 本机跑普通测试
-        run: go test -race -timeout 600s $(go list ./... | grep -v e2etest)
+        # 输出落盘，供失败时提取 FAIL/DATA RACE 关键段输出为 annotation（可匿名读取）
+        id: race
+        run: |
+          go test -race -timeout 600s $(go list ./... | grep -v e2etest) 2>&1 | tee race.log
+          exit ${PIPESTATUS[0]}
         shell: bash
         if: runner.os == 'Linux'
+
+      - name: Annotate race failures
+        # 提取测试失败与数据竞争摘要，写入 ::error:: 注解（无需登录即可在 API/网页看到）
+        if: runner.os == 'Linux' && failure() && steps.race.outcome == 'failure'
+        run: |
+          {
+            grep -E "^(--- FAIL|FAIL|ok |WARNING: DATA RACE)" race.log | head -40
+            echo "===== DATA RACE 详情 ====="
+            sed -n '/WARNING: DATA RACE/,/^==================$/p' race.log | head -100
+          } | while IFS= read -r line; do
+            echo "::error::${line:0:900}"
+          done
+        shell: bash
 
       - name: Build (Linux, web mode)
         if: runner.os == 'Linux'
