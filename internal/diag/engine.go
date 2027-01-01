@@ -1145,6 +1145,8 @@ func (e *Engine) checkRecord() *StageResult {
 			})
 		} else {
 			result.Passed = true
+			// 回放全链路校验（REC-002）：检索到录像后发起回放 INVITE → RTP → BYE
+			e.playbackCheck(result, fact.Items)
 		}
 	case <-e.ctxDone():
 		result.Passed = false
@@ -1164,6 +1166,104 @@ func (e *Engine) checkRecord() *StageResult {
 	}
 
 	return result
+}
+
+// playbackCheck 录像回放全链路校验（REC-002）。
+// 检索到录像后：发起 s=Playback 回放 INVITE（时间范围取首条记录、
+// 窗口裁剪到 ≤120 秒）→ 绑定真实接收端口收 RTP 5 秒 → 发 BYE 挂断。
+// 只回放一小段：完整回放会占用设备解码推流资源数分钟。
+func (e *Engine) playbackCheck(result *StageResult, items []sip.RecordItem) {
+	// 解析首条记录的时间范围
+	const recFmt = "2006-01-02 15:04:05"
+	st, err1 := time.ParseInLocation(recFmt, strings.TrimSpace(items[0].StartTime), time.Local)
+	et, err2 := time.ParseInLocation(recFmt, strings.TrimSpace(items[0].EndTime), time.Local)
+	if err1 != nil || err2 != nil || !et.After(st) {
+		result.Facts = append(result.Facts, "回放校验跳过：记录时间格式无法解析")
+		return
+	}
+	if et.Sub(st) > 120*time.Second {
+		et = st.Add(120 * time.Second)
+	}
+
+	channelID := e.selectChannel()
+	ssrc := "1" + fmt.Sprintf("%09d", time.Now().UnixNano()%1000000000) // 回放 SSRC 首位常用 1
+
+	receiver := sip.NewRTPReceiver(0)
+	if err := receiver.Start(); err != nil {
+		result.Facts = append(result.Facts, "回放校验跳过：接收端口绑定失败")
+		return
+	}
+
+	fact := "回放 INVITE 未发送"
+	resp, err := e.role.SendPlaybackInvite(e.cfg.DeviceID, channelID, receiver.LocalPort(), ssrc, st, et)
+	if err != nil {
+		result.Facts = append(result.Facts, "回放 INVITE 失败: "+err.Error())
+		result.Issues = append(result.Issues, sip.Issue{
+			RuleID:   "REC-002-INVITE-FAIL",
+			Category: sip.StageRecord,
+			Severity: sip.SeverityWarning,
+			Title:    "录像回放 INVITE 失败",
+			Explain:  fmt.Sprintf("录像检索正常，但发起回放（s=Playback）失败: %s。播放端将无法回看历史录像。", err.Error()),
+			Advice:   []string{"确认设备支持回放（部分低成本设备仅支持实时流）", "确认回放时间范围与录像时间重叠", "检查平台回放转发配置"},
+		})
+	} else if resp.StatusCode != 200 {
+		fact = fmt.Sprintf("回放 INVITE 被拒绝（%d %s）", resp.StatusCode, resp.ReasonPhrase)
+		result.Facts = append(result.Facts, fact)
+		result.Issues = append(result.Issues, sip.Issue{
+			RuleID:   "REC-002-INVITE-REJECT",
+			Category: sip.StageRecord,
+			Severity: sip.SeverityWarning,
+			Title:    fmt.Sprintf("录像回放被拒绝（%d）", resp.StatusCode),
+			Explain:  fmt.Sprintf("回放 INVITE 返回 %d。常见原因：并发流数限制（486）、时间范围无录像（404/403）、不支持回放（501）。", resp.StatusCode),
+			Advice:   []string{"确认设备并发流数上限", "确认回放时间窗口与录像重叠", "确认设备固件支持 GB28181 回放"},
+		})
+	} else {
+		fact = fmt.Sprintf("回放 INVITE 成功（SDP 媒体端口 %d），等待 RTP 5 秒", receiver.LocalPort())
+		// 等 RTP 5 秒（可被取消）
+		deadline := time.After(5 * time.Second)
+	tick:
+		for {
+			select {
+			case <-e.ctxDone():
+				break tick
+			case <-deadline:
+				break tick
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		stats := receiver.Stats()
+		if stats.TotalPackets == 0 {
+			result.Facts = append(result.Facts, "回放会话建立但未收到 RTP 流")
+			result.Issues = append(result.Issues, sip.Issue{
+				RuleID:   "REC-002-NORTP",
+				Category: sip.StageRecord,
+				Severity: sip.SeverityWarning,
+				Title:    "回放会话建立但未收到媒体流",
+				Explain:  "回放 INVITE 返回 200，但 5 秒内未收到 RTP。播放端会表现为一直缓冲。可能是设备回放推流异常或 SDP 端口未生效。",
+				Advice:   []string{"用 Wireshark 确认是否有流发往本机 SDP 端口", "检查设备回放推流配置与 NAT 环境"},
+			})
+		} else {
+			fact += fmt.Sprintf("，收到 %d 包（%.1f kbps，丢包 %d）", stats.TotalPackets, stats.AvgBitRate, stats.LostPackets)
+			if stats.TotalPackets < 25 { // 5 秒 PS 流通常远多于 25 包
+				result.Issues = append(result.Issues, sip.Issue{
+					RuleID:   "REC-002-LOWRATE",
+					Category: sip.StageRecord,
+					Severity: sip.SeverityAdvice,
+					Title:    "回放码率异常低",
+					Explain:  fmt.Sprintf("5 秒内仅收到 %d 个 RTP 包，回放可能缓慢或卡顿。", stats.TotalPackets),
+					Advice:   []string{"确认设备回放倍速控制", "检查网络带宽"},
+				})
+			}
+		}
+	}
+	result.Facts = append(result.Facts, fact)
+
+	receiver.Stop()
+	// 结束回放会话（避免占用设备并发流数）
+	channelID = e.selectChannel()
+	if err := e.role.SendBye(e.cfg.DeviceID, channelID); err == nil {
+		result.Facts = append(result.Facts, "已发送 BYE 结束回放会话")
+	}
 }
 
 // checkVoice 检查语音对讲环节（V1.1）。

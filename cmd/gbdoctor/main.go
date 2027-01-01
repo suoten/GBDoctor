@@ -29,7 +29,7 @@ import (
 // version 为包级变量而非常量：make-release.ps1 通过
 // go build -ldflags "-X main.version=..." 注入发布版本号，
 // -X 只对变量生效，写成 const 会导致发布版版本号永远是默认值。
-var version = "1.2.0"
+var version = "1.4.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -54,6 +54,8 @@ func main() {
 		cmdBatch(os.Args[2:])
 	case "pcap":
 		cmdPcap(os.Args[2:])
+	case "capture":
+		cmdCapture(os.Args[2:])
 	case "platform":
 		cmdPlatform(os.Args[2:])
 	case "web":
@@ -78,6 +80,7 @@ func usage() {
   gbdoctor netdiag  [flags]   网络诊断（端口/NAT/防火墙）
   gbdoctor batch    [flags]   批量体检（专业版）
   gbdoctor pcap     [flags]   pcap 离线分析
+  gbdoctor capture  [flags]   独立抓包（纯监听，不影响现网）
   gbdoctor platform [flags]   平台侧体检（模拟摄像头注册到真实平台）
   gbdoctor desktop              桌面应用（WebView2 窗口，无需浏览器）
   gbdoctor web      [flags]   启动 Web UI（浏览器操作界面）

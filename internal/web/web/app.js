@@ -591,9 +591,40 @@ function showProgressPanel() {
 async function cancelCheck() {
   try {
     await apiCall('/api/check/cancel', 'POST');
-    addLog('warn', '停止体检请求已发送…');
+    addLog('warn', '停止请求已发送…');
   } catch (e) {
     addLog('error', '停止失败: ' + e.message);
+  }
+}
+
+// ===== 批量巡检 =====
+async function runBatchCheck() {
+  const raw = document.getElementById('batch-devices').value || '';
+  const devices = raw.split(/[\n,;]+/)
+    .map(s => s.trim())
+    .filter(s => s && !s.startsWith('#'));
+  if (devices.length === 0) {
+    addLog('warn', '请填写至少一个设备编码（每行一个）');
+    return;
+  }
+  const invalid = devices.find(d => !isValidDeviceCode(d));
+  if (invalid) {
+    addLog('error', `设备编码无效: ${invalid}（应为 20 位数字）`);
+    return;
+  }
+  if (devices.length > 50) {
+    addLog('error', '单次巡检最多 50 台设备');
+    return;
+  }
+  try {
+    const res = await apiCall('/api/batch/check', 'POST', { devices });
+    addLog('info', `批量巡检已开始（${devices.length} 台）…`);
+    showProgressPanel();
+    const btn = document.getElementById('btn-batch-cancel');
+    if (btn) btn.classList.remove('hidden');
+    setTimeout(() => { if (btn) btn.classList.add('hidden'); }, 60000);
+  } catch (e) {
+    addLog('error', '批量巡检启动失败: ' + e.message);
   }
 }
 

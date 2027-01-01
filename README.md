@@ -240,6 +240,7 @@ gbdoctor check [flags]         # 对已注册设备执行全链路体检
 gbdoctor platform [flags]      # 平台侧体检
 gbdoctor netdiag [flags]       # 网络诊断
 gbdoctor pcap [flags]          # pcap 离线分析
+gbdoctor capture [flags]       # 独立抓包（纯监听，不影响现网）
 gbdoctor batch [flags]         # 批量体检
 gbdoctor version               # 版本号
 ```

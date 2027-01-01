@@ -582,6 +582,26 @@ body {
   font-size: 22px;
   font-weight: 700;
 }
+
+/* ===== 批量巡检 ===== */
+.batch-textarea {
+  width: 100%;
+  min-height: 88px;
+  padding: 10px 12px;
+  border: 1px solid var(--gray-light);
+  border-radius: 8px;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.7;
+  resize: vertical;
+  color: var(--text);
+  background: var(--bg);
+  transition: border-color 0.2s;
+}
+.batch-textarea:focus {
+  outline: none;
+  border-color: var(--primary);
+}
 .progress-header-actions {
   display: flex;
   align-items: center;

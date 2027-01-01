@@ -163,6 +163,23 @@ func BuildInviteSDP(channelID, platformIP string, mediaPort int, ssrc string) st
 		"y=%s\r\n", channelID, platformIP, platformIP, mediaPort, ssrc)
 }
 
+// BuildPlaybackSDP 构造录像回放 INVITE 的 SDP（GB/T 28181 §9.5）。
+// 与实时点播的区别：s=Playback、u=通道:0、t=携带检索到的时间范围。
+func BuildPlaybackSDP(channelID, platformIP string, mediaPort int, ssrc string, startTime, endTime time.Time) string {
+	const tfmt = "2006-01-02T15:04:05"
+	return fmt.Sprintf("v=0\r\n"+
+		"o=%s 0 0 IN IP4 %s\r\n"+
+		"s=Playback\r\n"+
+		"u=%s:0\r\n"+
+		"c=IN IP4 %s\r\n"+
+		"t=%s %s\r\n"+
+		"m=video %d RTP/AVP 96\r\n"+
+		"a=rtpmap:96 PS/90000\r\n"+
+		"a=recvonly\r\n"+
+		"y=%s\r\n", channelID, platformIP, channelID, platformIP,
+		startTime.Format(tfmt), endTime.Format(tfmt), mediaPort, ssrc)
+}
+
 // InviteFactFromResponse 从 INVITE 应答中提取事实。
 func InviteFactFromResponse(resp *SipMessage, channelID string) InviteFact {
 	fact := InviteFact{
@@ -197,10 +214,34 @@ type InviteDialog struct {
 	Transport string
 }
 
-// SendInvite 平台向设备发送 INVITE 请求（点播）。
+// SendInvite 平台向设备发送 INVITE 请求（实时点播）。
 // 返回设备最终应答（自动跳过 100 Trying / 180 Ringing 等临时响应）。
 // 成功建立会话后 dialog 会记录到角色中，供 SendBye 在原会话内挂断。
 func (r *DeviceSideRole) SendInvite(deviceID, channelID string, mediaPort int, ssrc string) (*SipMessage, error) {
+	session, ok := r.Session(deviceID)
+	if !ok {
+		return nil, fmt.Errorf("设备 %s 未注册", deviceID)
+	}
+	platformIP := r.advertisedHost(session.LastRegisterAddr)
+	sdp := BuildInviteSDP(channelID, platformIP, mediaPort, ssrc)
+	return r.sendInviteWithSDP(deviceID, channelID, mediaPort, ssrc, sdp)
+}
+
+// SendPlaybackInvite 平台向设备发送录像回放 INVITE（s=Playback + 时间范围）。
+// 前置条件：录像检索（QueryRecordInfo）已返回记录，调用方从记录项取时间范围。
+// 成功建立会话后同样记录 dialog，SendBye 可在原会话内挂断。
+func (r *DeviceSideRole) SendPlaybackInvite(deviceID, channelID string, mediaPort int, ssrc string, startTime, endTime time.Time) (*SipMessage, error) {
+	session, ok := r.Session(deviceID)
+	if !ok {
+		return nil, fmt.Errorf("设备 %s 未注册", deviceID)
+	}
+	platformIP := r.advertisedHost(session.LastRegisterAddr)
+	sdp := BuildPlaybackSDP(channelID, platformIP, mediaPort, ssrc, startTime, endTime)
+	return r.sendInviteWithSDP(deviceID, channelID, mediaPort, ssrc, sdp)
+}
+
+// sendInviteWithSDP 发送带指定 SDP 的 INVITE 并等待最终应答（实时点播/回放共用核心）。
+func (r *DeviceSideRole) sendInviteWithSDP(deviceID, channelID string, mediaPort int, ssrc, sdp string) (*SipMessage, error) {
 	session, ok := r.Session(deviceID)
 	if !ok {
 		return nil, fmt.Errorf("设备 %s 未注册", deviceID)
@@ -216,8 +257,6 @@ func (r *DeviceSideRole) SendInvite(deviceID, channelID string, mediaPort int, s
 	// 设备/NAT 网关无法回送响应；若 SDP 回退 127.0.0.1，真机会向自己推流。
 	platformIP := r.advertisedHost(session.LastRegisterAddr)
 	localAddr := fmt.Sprintf("%s:%d", platformIP, r.LocalPort())
-
-	sdp := BuildInviteSDP(channelID, platformIP, mediaPort, ssrc)
 
 	// Via 协议必须与会话实际传输一致，部分设备按 Via 协议回送响应
 	viaProto := "UDP"

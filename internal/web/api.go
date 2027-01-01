@@ -31,6 +31,7 @@ type Server struct {
 	hub        *Hub
 	version    string
 	reports    map[string]*diag.ReportData    // 历史报告内存索引（持久化到磁盘）
+	batchHTML  map[string]string              // 批量巡检汇总报告（batchID → HTML）
 	reportDir  string                         // 报告持久化目录（GBDOCTOR_REPORT_DIR 或用户数据目录）
 	cameras    map[string]*sip.CameraSideRole // 模拟设备（deviceID → camera）
 	busy       atomic.Bool                    // 异步诊断任务互斥（体检/自检/平台体检/网络诊断同一时刻仅允许一个）
@@ -56,6 +57,7 @@ func NewServer(version string) *Server {
 		hub:        NewHub(),
 		version:    version,
 		reports:    make(map[string]*diag.ReportData),
+		batchHTML:  make(map[string]string),
 		reportDir:  reportDir,
 		cameras:    make(map[string]*sip.CameraSideRole),
 	}
@@ -145,6 +147,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/netdiag", s.handleNetdiag)
 	mux.HandleFunc("/api/reports", s.handleReportList)
 	mux.HandleFunc("/api/reports/diff", s.handleReportDiff)
+	mux.HandleFunc("/api/batch/check", s.handleBatchCheck)
 	mux.HandleFunc("/api/report/", s.handleReportGet)
 	mux.HandleFunc("/api/troubleshoot", s.handleTroubleshoot)
 	mux.HandleFunc("/api/quickstart", s.handleQuickStart)
@@ -1023,6 +1026,159 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleBatchCheck 批量巡检（POST /api/batch/check）。
+// 对多台设备逐台执行体检，实时广播进度，最终生成批量汇总报告。
+func (s *Server) handleBatchCheck(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		jsonError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+
+	var req struct {
+		Devices []string `json:"devices"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+		jsonError(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	if len(req.Devices) == 0 {
+		jsonError(w, http.StatusBadRequest, "devices 不能为空")
+		return
+	}
+	// 上限保护：单次巡检最多 50 台，防止长时间占用任务通道
+	if len(req.Devices) > 50 {
+		jsonError(w, http.StatusBadRequest, "单次巡检最多 50 台设备")
+		return
+	}
+	for _, d := range req.Devices {
+		if msg := validateDeviceCode(d); msg != "" {
+			jsonError(w, http.StatusBadRequest, "设备编码无效: "+d+"（"+msg+"）")
+			return
+		}
+	}
+
+	if !s.busy.CompareAndSwap(false, true) {
+		jsonError(w, http.StatusConflict, "已有诊断任务在运行中，请等待完成后再试")
+		return
+	}
+
+	s.mu.Lock()
+	role := s.role
+	re := s.ruleEngine
+	s.mu.Unlock()
+
+	if role == nil {
+		s.busy.Store(false)
+		jsonError(w, http.StatusConflict, "模拟平台未启动，请先启动 SIP 仿真")
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.taskMu.Lock()
+	s.taskCtx = ctx
+	s.taskCancel = cancel
+	s.taskMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.taskMu.Lock()
+			if s.taskCtx == ctx {
+				s.taskCtx = nil
+				s.taskCancel = nil
+			}
+			s.taskMu.Unlock()
+			cancel()
+			s.busy.Store(false)
+			if p := recover(); p != nil {
+				s.hub.BroadcastLog("error", fmt.Sprintf("批量巡检内部错误: %v", p))
+				s.hub.BroadcastStatus("idle", nil)
+			}
+		}()
+
+		batchID := fmt.Sprintf("BATCH-%s", time.Now().Format("20060102-150405"))
+		results := make([]*diag.ReportData, 0, len(req.Devices))
+		passed, canceledCount := 0, 0
+
+		for i, dev := range req.Devices {
+			if ctx.Err() != nil {
+				canceledCount = len(req.Devices) - i
+				break
+			}
+			s.hub.BroadcastLog("info", fmt.Sprintf("🔬 批量巡检 [%d/%d]: 设备 %s", i+1, len(req.Devices), dev))
+			s.hub.BroadcastStatus("checking", dev)
+
+			var reportData *diag.ReportData
+			if _, ok := role.Session(dev); !ok {
+				// 未注册设备：合成最小报告（跳过长超时等待）
+				now := time.Now()
+				reportData = &diag.ReportData{
+					ReportID:  fmt.Sprintf("GBD-%s-%04d", now.Format("20060102-150405"), now.UnixNano()%10000),
+					DeviceID:  dev,
+					StartTime: now,
+					EndTime:   now,
+				}
+				reportData.AllIssues = append(reportData.AllIssues, sip.Issue{
+					RuleID:   "BATCH-NOT-REGISTERED",
+					Severity: sip.Severity("critical"),
+					Title:    "设备未注册到模拟平台，无法体检",
+					Explain:  "该设备编码在模拟平台上没有活跃会话。请确认设备在线并已配置本平台地址后重试。",
+				})
+				reportData.Score, reportData.Passed = 0, false
+				s.hub.BroadcastLog("warn", fmt.Sprintf("设备 %s 未注册，跳过体检（计 0 分）", dev))
+			} else {
+				engine := diag.NewEngine(role, re, diag.CheckConfig{DeviceID: dev})
+				reportData = engine.RunContext(ctx)
+				for _, stage := range reportData.Stages {
+					s.hub.BroadcastStage(stage)
+				}
+			}
+
+			s.saveReport(reportData)
+			results = append(results, reportData)
+			if reportData.Passed {
+				passed++
+			}
+			s.hub.BroadcastLog("info", fmt.Sprintf("📊 %s: 得分 %d/100, 问题 %d 个",
+				dev, reportData.Score, len(reportData.AllIssues)))
+		}
+
+		if len(results) == 0 {
+			s.hub.BroadcastLog("warn", "批量巡检已取消，无结果")
+			s.hub.BroadcastStatus("idle", nil)
+			return
+		}
+
+		// 生成并保存批量汇总报告
+		batch := &report.BatchReportData{
+			BatchID:     batchID,
+			StartTime:   results[0].StartTime,
+			DeviceCount: len(req.Devices),
+			PassedCount: passed,
+			FailedCount: len(results) - passed,
+			Reports:     results,
+		}
+		batchHTML, err := report.GenerateBatchReport(batch)
+		if err == nil {
+			s.mu.Lock()
+			s.batchHTML[batchID] = batchHTML
+			s.mu.Unlock()
+			_ = os.WriteFile(filepath.Join(s.reportDir, batchID+".html"), []byte(batchHTML), 0644)
+		}
+
+		if canceledCount > 0 {
+			s.hub.BroadcastLog("warn", fmt.Sprintf("批量巡检已取消，剩余 %d 台未检", canceledCount))
+		}
+		s.hub.BroadcastLog("info", fmt.Sprintf("✅ 批量巡检完成: %d/%d 台通过，汇总报告 %s",
+			passed, len(results), batchID))
+		s.hub.BroadcastDone(passed*100/len(results), passed == len(results), batchID, 0)
+		s.hub.BroadcastStatus("idle", nil)
+	}()
+
+	jsonResponse(w, http.StatusAccepted, map[string]string{
+		"message": fmt.Sprintf("批量巡检已开始（%d 台），请通过 WebSocket 关注实时进度", len(req.Devices)),
+	})
+}
+
 // handleSelftest 本机回环自检。
 // handleCheckCancel 取消当前运行中的体检任务（POST /api/check/cancel）。
 // 通过 context 取消 Engine.RunContext：当前环节中断、剩余环节跳过，
@@ -1478,9 +1634,23 @@ func (s *Server) handleReportGet(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	rp, ok := s.reports[reportID]
+	batch, batchOK := s.batchHTML[reportID]
 	s.mu.Unlock()
 
+	if !ok && batchOK {
+		// 批量巡检汇总报告（纯 HTML）
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte(batch))
+		return
+	}
+
 	if !ok {
+		// 尝试从磁盘恢复（重启后内存索引丢失但文件还在）
+		if data, err := os.ReadFile(filepath.Join(s.reportDir, reportID+".html")); err == nil && len(data) > 0 {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Write(data)
+			return
+		}
 		jsonError(w, http.StatusNotFound, "报告不存在")
 		return
 	}
