@@ -50,16 +50,18 @@ jobs:
         if: runner.os == 'Linux'
 
       - name: Annotate race failures
-        # 提取测试失败与数据竞争摘要，写入 ::error:: 注解（无需登录即可在 API/网页看到）
+        # 把 FAIL 行 + DATA RACE 完整段落合并为单条 ::error:: 注解
+        # （GitHub 每 job 注解条数有上限，合并可绕过截断；换行用 %0A 编码）
         if: runner.os == 'Linux' && failure() && steps.race.outcome == 'failure'
         run: |
-          {
-            grep -E "^(--- FAIL|FAIL|ok |WARNING: DATA RACE)" race.log | head -40
-            echo "===== DATA RACE 详情 ====="
-            sed -n '/WARNING: DATA RACE/,/^==================$/p' race.log | head -100
-          } | while IFS= read -r line; do
-            echo "::error::${line:0:900}"
-          done
+          BODY=$(
+            {
+              grep -E -- "--- FAIL|FAIL\t|FAIL$" race.log | head -5
+              echo "===== DATA RACE 段 ====="
+              awk '/WARNING: DATA RACE/{f=1} f&&n<110{print;n++}' race.log
+            } | sed 's/%/%25/g; s/\r/%0D/g' | sed -z 's/\n/%0A/g'
+          )
+          echo "::error::${BODY:0:3900}"
         shell: bash
 
       - name: Build (Linux, web mode)
