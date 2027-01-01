@@ -38,6 +38,7 @@ const (
 	StageRecord     CheckStage = "record"
 	StageVoice      CheckStage = "voice"
 	StageGB2022     CheckStage = "gb2022"
+	StageCascade    CheckStage = "cascade"
 )
 
 // StageResult 为单个环节的检查结果。
@@ -87,6 +88,7 @@ type CheckConfig struct {
 	SkipRecord      bool
 	SkipVoice       bool
 	SkipGB2022      bool
+	SkipCascade     bool
 }
 
 // Engine 为体检引擎。
@@ -367,6 +369,15 @@ func (e *Engine) RunContext(ctx context.Context) *ReportData {
 		report.AllIssues = append(report.AllIssues, gbResult.Issues...)
 	} else {
 		report.Stages = append(report.Stages, StageResult{Stage: StageGB2022, Skipped: true})
+	}
+
+	// 环节 13：级联体检（V1.4）
+	if !e.cfg.SkipCascade {
+		casResult := e.runOrSkip(StageCascade, e.checkCascade)
+		report.Stages = append(report.Stages, *casResult)
+		report.AllIssues = append(report.AllIssues, casResult.Issues...)
+	} else {
+		report.Stages = append(report.Stages, StageResult{Stage: StageCascade, Skipped: true})
 	}
 
 	// 证据条数
@@ -1165,6 +1176,122 @@ func (e *Engine) checkRecord() *StageResult {
 		})
 	}
 
+	return result
+}
+
+// checkCascade 级联体检环节（环节 13，V1.4）。
+// 模拟一个下级平台（虚拟编码：设备编码类型位改为 200）注册到本模拟上级，
+// 校验级联三大能力：注册（Digest 鉴权）→ 心跳 → 目录查询透传。
+// 结束后自动注销并关闭虚拟下级，不占用设备编码会话。
+func (e *Engine) checkCascade() *StageResult {
+	result := &StageResult{
+		Stage:     StageCascade,
+		StartTime: time.Now(),
+	}
+	defer func() {
+		result.Duration = time.Since(result.StartTime)
+	}()
+
+	if len(e.cfg.DeviceID) != 20 {
+		result.Passed = false
+		result.Facts = append(result.Facts, "设备编码非法（非 20 位），级联体检跳过")
+		return result
+	}
+	// 虚拟下级平台编码：类型位（第 11-13 位）改为 200
+	virtualID := e.cfg.DeviceID[:10] + "200" + e.cfg.DeviceID[13:]
+
+	cam := sip.NewCameraSideRole(sip.CameraConfig{
+		ServerAddr: fmt.Sprintf("127.0.0.1:%d", e.role.LocalPort()),
+		ServerID:   e.role.ServerID(),
+		DeviceID:   virtualID,
+		Password:   e.cfg.Password,
+		Transport:  "udp",
+		Timeout:    5 * time.Second,
+	})
+	defer cam.Close()
+
+	registerOK := false
+	// 1. 级联注册（Digest 鉴权由 CameraSideRole 内部完成 401 重试）
+	resp, _, err := cam.Register()
+	if err != nil {
+		result.Issues = append(result.Issues, sip.Issue{
+			RuleID:   "CAS-001-REG-FAIL",
+			Category: sip.StageCascade,
+			Severity: sip.SeverityBlocking,
+			Title:    "级联注册失败",
+			Explain:  fmt.Sprintf("虚拟下级平台 %s 注册到模拟上级失败: %s", virtualID, err.Error()),
+			Advice:   []string{"检查模拟平台是否正常运行", "确认本机回环未被安全软件拦截"},
+		})
+		result.Facts = append(result.Facts, "级联注册失败: "+err.Error())
+		return result
+	}
+	if resp.StatusCode != 200 {
+		result.Issues = append(result.Issues, sip.Issue{
+			RuleID:   "CAS-001-REG-REJECT",
+			Category: sip.StageCascade,
+			Severity: sip.SeverityBlocking,
+			Title:    fmt.Sprintf("级联注册被拒绝（%d）", resp.StatusCode),
+			Explain:  fmt.Sprintf("模拟上级对虚拟下级平台 %s 的注册返回 %d。", virtualID, resp.StatusCode),
+			Advice:   []string{"检查模拟平台鉴权配置", "确认设备编码区域码与平台匹配"},
+		})
+		result.Facts = append(result.Facts, fmt.Sprintf("级联注册被拒绝（%d）", resp.StatusCode))
+		return result
+	}
+	registerOK = true
+	result.Facts = append(result.Facts, fmt.Sprintf("虚拟下级平台 %s 注册成功", virtualID))
+
+	// 2. 级联心跳
+	ka, err := cam.Keepalive(1)
+	if err == nil && ka.StatusCode == 200 {
+		result.Facts = append(result.Facts, "级联心跳正常（200 OK）")
+	} else {
+		result.Issues = append(result.Issues, sip.Issue{
+			RuleID:   "CAS-002-KA-FAIL",
+			Category: sip.StageCascade,
+			Severity: sip.SeverityWarning,
+			Title:    "级联心跳异常",
+			Explain:  "下级平台注册成功但心跳未得到正常应答。上级平台可能未维护会话状态。",
+			Advice:   []string{"检查上级平台心跳处理逻辑", "确认注册 Expires 与心跳周期匹配"},
+		})
+	}
+
+	// 3. 目录查询透传（模拟上级查询虚拟下级的目录）
+	catCh := make(chan sip.CatalogFact, 1)
+	cancelCat := e.role.OnCatalog(func(f sip.CatalogFact) {
+		if f.DeviceID == virtualID {
+			select {
+			case catCh <- f:
+			default:
+			}
+		}
+	})
+	defer cancelCat()
+
+	if err := e.role.QueryCatalog(virtualID); err != nil {
+		result.Facts = append(result.Facts, "目录查询发送失败: "+err.Error())
+	} else {
+		select {
+		case f := <-catCh:
+			result.Passed = registerOK
+			result.Facts = append(result.Facts, fmt.Sprintf("级联目录查询返回 %d 条通道", len(f.Items)))
+			return result
+		case <-e.ctxDone():
+			return e.cancelledStage(StageCascade)
+		case <-time.After(8 * time.Second):
+			result.Issues = append(result.Issues, sip.Issue{
+				RuleID:   "CAS-003-CATALOG-TIMEOUT",
+				Category: sip.StageCascade,
+				Severity: sip.SeverityWarning,
+				Title:    "级联目录查询无应答",
+				Explain:  "上级平台向级联下级查询目录，8 秒内未收到目录应答。播放端将看不到级联通道。",
+				Advice:   []string{"确认下级平台实现 Catalog 查询应答", "检查目录 SN 匹配与分包逻辑"},
+			})
+			result.Facts = append(result.Facts, "级联目录查询超时（8s）")
+		}
+	}
+
+	// 注册/心跳通过但目录查询未透传成功 → 环节不通过
+	result.Passed = false
 	return result
 }
 

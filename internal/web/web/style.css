@@ -602,6 +602,39 @@ body {
   outline: none;
   border-color: var(--primary);
 }
+
+/* ===== 定时巡检 ===== */
+.patrol-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--gray-light);
+  font-size: 13px;
+}
+.patrol-row > label {
+  font-weight: 600;
+  color: var(--text);
+}
+.patrol-inputs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary, #666);
+}
+.patrol-minutes {
+  width: 64px;
+  padding: 4px 8px;
+  border: 1px solid var(--gray-light);
+  border-radius: 6px;
+  font-size: 13px;
+}
+.patrol-state {
+  color: var(--primary);
+  font-size: 12px;
+}
 .progress-header-actions {
   display: flex;
   align-items: center;

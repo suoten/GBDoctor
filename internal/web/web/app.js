@@ -20,7 +20,62 @@ const STAGES = [
   { key: 'record',     label: '录像' },
   { key: 'voice',      label: '语音' },
   { key: 'gb2022',     label: '2022新标' },
+  { key: 'cascade',    label: '级联' },
 ];
+
+// ===== 定时巡检 =====
+function setPatrolUI(running, info) {
+  const startBtn = document.getElementById('btn-patrol-start');
+  const stopBtn = document.getElementById('btn-patrol-stop');
+  const state = document.getElementById('patrol-state');
+  if (!startBtn || !stopBtn) return;
+  startBtn.classList.toggle('hidden', !!running);
+  stopBtn.classList.toggle('hidden', !running);
+  if (state) {
+    state.textContent = running
+      ? `运行中（${info.devices ? info.devices.length : 0} 台，每 ${info.interval_minutes || '?'} 分钟${info.last_run ? '，上轮 ' + info.last_run : ''}）`
+      : '';
+  }
+}
+
+async function refreshPatrolStatus() {
+  try {
+    const data = await apiCall('/api/patrol/status');
+    setPatrolUI(data.running, data);
+  } catch (e) { /* 忽略 */ }
+}
+
+async function startPatrol() {
+  const raw = document.getElementById('batch-devices').value || '';
+  const devices = raw.split(/[\n,;]+/).map(s => s.trim()).filter(s => s && !s.startsWith('#'));
+  if (devices.length === 0) {
+    addLog('warn', '请在批量巡检输入框填写设备列表后再启动定时计划');
+    return;
+  }
+  const invalid = devices.find(d => !isValidDeviceCode(d));
+  if (invalid) {
+    addLog('error', `设备编码无效: ${invalid}`);
+    return;
+  }
+  const minutes = parseInt(document.getElementById('patrol-interval').value) || 10;
+  try {
+    const res = await apiCall('/api/patrol/start', 'POST', { devices, interval_minutes: minutes });
+    addLog('info', res.message || '定时巡检已启动');
+    setPatrolUI(true, { devices, interval_minutes: minutes });
+  } catch (e) {
+    addLog('error', '定时巡检启动失败: ' + e.message);
+  }
+}
+
+async function stopPatrol() {
+  try {
+    const res = await apiCall('/api/patrol/stop', 'POST');
+    addLog('info', res.stopped ? '定时巡检已停止' : '当前没有运行中的定时巡检');
+    setPatrolUI(false, {});
+  } catch (e) {
+    addLog('error', '停止失败: ' + e.message);
+  }
+}
 
 // ===== 初始化 =====
 document.addEventListener('DOMContentLoaded', () => {
@@ -28,6 +83,9 @@ document.addEventListener('DOMContentLoaded', () => {
   loadStatus();
   // 每 5 秒刷新状态
   setInterval(loadStatus, 5000);
+  // 页面加载与每 30 秒刷新定时巡检计划状态
+  refreshPatrolStatus();
+  setInterval(refreshPatrolStatus, 30000);
   // 标记 SIP 端口输入框是否被用户手动修改（UX-06：端口回退提示不覆盖用户输入）
   const portInput = document.getElementById('sim-port');
   if (portInput) {

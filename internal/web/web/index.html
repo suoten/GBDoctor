@@ -451,6 +451,19 @@
             <svg width="14" height="14"><use href="#i-stop"/></svg> 停止巡检
           </button>
         </div>
+        <div class="patrol-row">
+          <label for="patrol-interval">定时巡检</label>
+          <span class="patrol-inputs">
+            每 <input type="number" id="patrol-interval" min="1" max="1440" value="10" class="patrol-minutes"> 分钟一轮
+          </span>
+          <button class="btn btn-secondary btn-sm" id="btn-patrol-start" onclick="startPatrol()">
+            启动计划
+          </button>
+          <button class="btn btn-danger btn-sm hidden" id="btn-patrol-stop" onclick="stopPatrol()">
+            停止计划
+          </button>
+          <span id="patrol-state" class="patrol-state"></span>
+        </div>
       </div>
     </section>
 

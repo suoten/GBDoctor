@@ -32,6 +32,12 @@ type Server struct {
 	version    string
 	reports    map[string]*diag.ReportData    // 历史报告内存索引（持久化到磁盘）
 	batchHTML  map[string]string              // 批量巡检汇总报告（batchID → HTML）
+
+	patrolMu       sync.Mutex          // 保护定时巡检计划状态
+	patrolCancel   context.CancelFunc  // 当前巡检计划取消函数（nil = 无计划）
+	patrolDevices  []string            // 巡检设备列表
+	patrolInterval time.Duration       // 巡检间隔
+	patrolLastRun  time.Time           // 最近一轮执行时间
 	reportDir  string                         // 报告持久化目录（GBDOCTOR_REPORT_DIR 或用户数据目录）
 	cameras    map[string]*sip.CameraSideRole // 模拟设备（deviceID → camera）
 	busy       atomic.Bool                    // 异步诊断任务互斥（体检/自检/平台体检/网络诊断同一时刻仅允许一个）
@@ -148,6 +154,9 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("/api/reports", s.handleReportList)
 	mux.HandleFunc("/api/reports/diff", s.handleReportDiff)
 	mux.HandleFunc("/api/batch/check", s.handleBatchCheck)
+	mux.HandleFunc("/api/patrol/start", s.handlePatrolStart)
+	mux.HandleFunc("/api/patrol/stop", s.handlePatrolStop)
+	mux.HandleFunc("/api/patrol/status", s.handlePatrolStatus)
 	mux.HandleFunc("/api/report/", s.handleReportGet)
 	mux.HandleFunc("/api/troubleshoot", s.handleTroubleshoot)
 	mux.HandleFunc("/api/quickstart", s.handleQuickStart)
@@ -929,6 +938,7 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 		SkipRecord     bool   `json:"skip_record"`
 		SkipVoice      bool   `json:"skip_voice"`
 		SkipGB2022     bool   `json:"skip_gb2022"`
+		SkipCascade    bool   `json:"skip_cascade"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonError(w, http.StatusBadRequest, "请求体解析失败")
@@ -999,6 +1009,7 @@ func (s *Server) handleCheck(w http.ResponseWriter, r *http.Request) {
 			SkipRecord:     req.SkipRecord,
 			SkipVoice:      req.SkipVoice,
 			SkipGB2022:     req.SkipGB2022,
+			SkipCascade:    req.SkipCascade,
 		})
 
 		reportData := engine.RunContext(ctx)
@@ -1064,7 +1075,6 @@ func (s *Server) handleBatchCheck(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	role := s.role
-	re := s.ruleEngine
 	s.mu.Unlock()
 
 	if role == nil {
@@ -1095,88 +1105,250 @@ func (s *Server) handleBatchCheck(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 
-		batchID := fmt.Sprintf("BATCH-%s", time.Now().Format("20060102-150405"))
-		results := make([]*diag.ReportData, 0, len(req.Devices))
-		passed, canceledCount := 0, 0
-
-		for i, dev := range req.Devices {
-			if ctx.Err() != nil {
-				canceledCount = len(req.Devices) - i
-				break
-			}
-			s.hub.BroadcastLog("info", fmt.Sprintf("🔬 批量巡检 [%d/%d]: 设备 %s", i+1, len(req.Devices), dev))
-			s.hub.BroadcastStatus("checking", dev)
-
-			var reportData *diag.ReportData
-			if _, ok := role.Session(dev); !ok {
-				// 未注册设备：合成最小报告（跳过长超时等待）
-				now := time.Now()
-				reportData = &diag.ReportData{
-					ReportID:  fmt.Sprintf("GBD-%s-%04d", now.Format("20060102-150405"), now.UnixNano()%10000),
-					DeviceID:  dev,
-					StartTime: now,
-					EndTime:   now,
-				}
-				reportData.AllIssues = append(reportData.AllIssues, sip.Issue{
-					RuleID:   "BATCH-NOT-REGISTERED",
-					Severity: sip.Severity("critical"),
-					Title:    "设备未注册到模拟平台，无法体检",
-					Explain:  "该设备编码在模拟平台上没有活跃会话。请确认设备在线并已配置本平台地址后重试。",
-				})
-				reportData.Score, reportData.Passed = 0, false
-				s.hub.BroadcastLog("warn", fmt.Sprintf("设备 %s 未注册，跳过体检（计 0 分）", dev))
-			} else {
-				engine := diag.NewEngine(role, re, diag.CheckConfig{DeviceID: dev})
-				reportData = engine.RunContext(ctx)
-				for _, stage := range reportData.Stages {
-					s.hub.BroadcastStage(stage)
-				}
-			}
-
-			s.saveReport(reportData)
-			results = append(results, reportData)
-			if reportData.Passed {
-				passed++
-			}
-			s.hub.BroadcastLog("info", fmt.Sprintf("📊 %s: 得分 %d/100, 问题 %d 个",
-				dev, reportData.Score, len(reportData.AllIssues)))
-		}
-
-		if len(results) == 0 {
-			s.hub.BroadcastLog("warn", "批量巡检已取消，无结果")
-			s.hub.BroadcastStatus("idle", nil)
-			return
-		}
-
-		// 生成并保存批量汇总报告
-		batch := &report.BatchReportData{
-			BatchID:     batchID,
-			StartTime:   results[0].StartTime,
-			DeviceCount: len(req.Devices),
-			PassedCount: passed,
-			FailedCount: len(results) - passed,
-			Reports:     results,
-		}
-		batchHTML, err := report.GenerateBatchReport(batch)
-		if err == nil {
-			s.mu.Lock()
-			s.batchHTML[batchID] = batchHTML
-			s.mu.Unlock()
-			_ = os.WriteFile(filepath.Join(s.reportDir, batchID+".html"), []byte(batchHTML), 0644)
-		}
-
-		if canceledCount > 0 {
-			s.hub.BroadcastLog("warn", fmt.Sprintf("批量巡检已取消，剩余 %d 台未检", canceledCount))
-		}
-		s.hub.BroadcastLog("info", fmt.Sprintf("✅ 批量巡检完成: %d/%d 台通过，汇总报告 %s",
-			passed, len(results), batchID))
-		s.hub.BroadcastDone(passed*100/len(results), passed == len(results), batchID, 0)
-		s.hub.BroadcastStatus("idle", nil)
+		s.runBatch(ctx, req.Devices)
 	}()
 
 	jsonResponse(w, http.StatusAccepted, map[string]string{
 		"message": fmt.Sprintf("批量巡检已开始（%d 台），请通过 WebSocket 关注实时进度", len(req.Devices)),
 	})
+}
+
+// runBatch 执行一次批量巡检（手动触发与定时巡检共用核心）。
+// 调用方需已持有 busy 锁并启动 SIP 仿真；完成后释放 busy 并广播状态。
+func (s *Server) runBatch(ctx context.Context, devices []string) {
+	s.mu.Lock()
+	role := s.role
+	re := s.ruleEngine
+	s.mu.Unlock()
+
+	batchID := fmt.Sprintf("BATCH-%s", time.Now().Format("20060102-150405"))
+	results := make([]*diag.ReportData, 0, len(devices))
+	passed, canceledCount := 0, 0
+
+	for i, dev := range devices {
+		if ctx.Err() != nil {
+			canceledCount = len(devices) - i
+			break
+		}
+		s.hub.BroadcastLog("info", fmt.Sprintf("🔬 批量巡检 [%d/%d]: 设备 %s", i+1, len(devices), dev))
+		s.hub.BroadcastStatus("checking", dev)
+
+		var reportData *diag.ReportData
+		if _, ok := role.Session(dev); !ok {
+			// 未注册设备：合成最小报告（跳过长超时等待）
+			now := time.Now()
+			reportData = &diag.ReportData{
+				ReportID:  fmt.Sprintf("GBD-%s-%04d", now.Format("20060102-150405"), now.UnixNano()%10000),
+				DeviceID:  dev,
+				StartTime: now,
+				EndTime:   now,
+			}
+			reportData.AllIssues = append(reportData.AllIssues, sip.Issue{
+				RuleID:   "BATCH-NOT-REGISTERED",
+				Severity: sip.Severity("critical"),
+				Title:    "设备未注册到模拟平台，无法体检",
+				Explain:  "该设备编码在模拟平台上没有活跃会话。请确认设备在线并已配置本平台地址后重试。",
+			})
+			reportData.Score, reportData.Passed = 0, false
+			s.hub.BroadcastLog("warn", fmt.Sprintf("设备 %s 未注册，跳过体检（计 0 分）", dev))
+		} else {
+			engine := diag.NewEngine(role, re, diag.CheckConfig{DeviceID: dev})
+			reportData = engine.RunContext(ctx)
+			for _, stage := range reportData.Stages {
+				s.hub.BroadcastStage(stage)
+			}
+		}
+
+		s.saveReport(reportData)
+		results = append(results, reportData)
+		if reportData.Passed {
+			passed++
+		}
+		s.hub.BroadcastLog("info", fmt.Sprintf("📊 %s: 得分 %d/100, 问题 %d 个",
+			dev, reportData.Score, len(reportData.AllIssues)))
+	}
+
+	if len(results) == 0 {
+		s.hub.BroadcastLog("warn", "批量巡检已取消，无结果")
+		s.hub.BroadcastStatus("idle", nil)
+		return
+	}
+
+	// 生成并保存批量汇总报告
+	batch := &report.BatchReportData{
+		BatchID:     batchID,
+		StartTime:   results[0].StartTime,
+		DeviceCount: len(devices),
+		PassedCount: passed,
+		FailedCount: len(results) - passed,
+		Reports:     results,
+	}
+	batchHTML, err := report.GenerateBatchReport(batch)
+	if err == nil {
+		s.mu.Lock()
+		s.batchHTML[batchID] = batchHTML
+		s.mu.Unlock()
+		_ = os.WriteFile(filepath.Join(s.reportDir, batchID+".html"), []byte(batchHTML), 0644)
+	}
+
+	if canceledCount > 0 {
+		s.hub.BroadcastLog("warn", fmt.Sprintf("批量巡检已取消，剩余 %d 台未检", canceledCount))
+	}
+	s.hub.BroadcastLog("info", fmt.Sprintf("✅ 批量巡检完成: %d/%d 台通过，汇总报告 %s",
+		passed, len(results), batchID))
+	s.hub.BroadcastDone(passed*100/len(results), passed == len(results), batchID, 0)
+	s.hub.BroadcastStatus("idle", nil)
+}
+
+// handlePatrolStart 启动定时巡检计划（POST /api/patrol/start）。
+// 请求体 {devices: [...], interval_minutes: N}；每 N 分钟自动执行一次批量巡检。
+func (s *Server) handlePatrolStart(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		jsonError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+
+	var req struct {
+		Devices         []string `json:"devices"`
+		IntervalMinutes int      `json:"interval_minutes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&req); err != nil {
+		jsonError(w, http.StatusBadRequest, "请求体解析失败")
+		return
+	}
+	if len(req.Devices) == 0 {
+		jsonError(w, http.StatusBadRequest, "devices 不能为空")
+		return
+	}
+	if len(req.Devices) > 50 {
+		jsonError(w, http.StatusBadRequest, "单次巡检最多 50 台设备")
+		return
+	}
+	for _, d := range req.Devices {
+		if msg := validateDeviceCode(d); msg != "" {
+			jsonError(w, http.StatusBadRequest, "设备编码无效: "+d+"（"+msg+"）")
+			return
+		}
+	}
+	if req.IntervalMinutes < 1 || req.IntervalMinutes > 1440 {
+		jsonError(w, http.StatusBadRequest, "interval_minutes 需在 1~1440 之间")
+		return
+	}
+
+	// 已有计划在运行：先停止旧的
+	s.patrolStop()
+
+	patrolCtx, patrolCancel := context.WithCancel(context.Background())
+	s.patrolMu.Lock()
+	s.patrolCancel = patrolCancel
+	s.patrolDevices = req.Devices
+	s.patrolInterval = time.Duration(req.IntervalMinutes) * time.Minute
+	s.patrolLastRun = time.Time{}
+	s.patrolMu.Unlock()
+
+	s.hub.BroadcastLog("info", fmt.Sprintf("⏰ 定时巡检已启动：%d 台设备，每 %d 分钟一次", len(req.Devices), req.IntervalMinutes))
+
+	go func() {
+		defer patrolCancel()
+		ticker := time.NewTicker(s.patrolInterval)
+		// 启动即先执行一轮
+		first := true
+		for {
+			if !first {
+				select {
+				case <-patrolCtx.Done():
+					return
+				case <-ticker.C:
+				}
+			} else {
+				first = false
+				// 首轮立即执行（稍等让启动请求返回）
+				time.Sleep(500 * time.Millisecond)
+			}
+			if patrolCtx.Err() != nil {
+				return
+			}
+			// 与手动任务互斥：拿不到锁就跳过本轮
+			if !s.busy.CompareAndSwap(false, true) {
+				s.hub.BroadcastLog("warn", "定时巡检本轮跳过：有手动诊断任务正在运行")
+				continue
+			}
+			s.patrolMu.Lock()
+			s.patrolLastRun = time.Now()
+			devs := s.patrolDevices
+			s.patrolMu.Unlock()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			s.taskMu.Lock()
+			s.taskCtx = ctx
+			s.taskCancel = cancel
+			s.taskMu.Unlock()
+
+			s.hub.BroadcastLog("info", "⏰ 定时巡检开始…")
+			s.runBatch(ctx, devs)
+
+			s.taskMu.Lock()
+			if s.taskCtx == ctx {
+				s.taskCtx = nil
+				s.taskCancel = nil
+			}
+			s.taskMu.Unlock()
+			cancel()
+			s.busy.Store(false)
+		}
+	}()
+
+	jsonResponse(w, http.StatusAccepted, map[string]string{
+		"message": fmt.Sprintf("定时巡检已启动（%d 台，每 %d 分钟）", len(req.Devices), req.IntervalMinutes),
+	})
+}
+
+// handlePatrolStop 停止定时巡检计划（POST /api/patrol/stop）。
+func (s *Server) handlePatrolStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		jsonError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	stopped := s.patrolStop()
+	if stopped {
+		s.hub.BroadcastLog("info", "定时巡检已停止")
+	}
+	jsonResponse(w, http.StatusOK, map[string]bool{"stopped": stopped})
+}
+
+// handlePatrolStatus 定时巡检计划状态（GET /api/patrol/status）。
+func (s *Server) handlePatrolStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		jsonError(w, http.StatusMethodNotAllowed, "仅支持 GET")
+		return
+	}
+	s.patrolMu.Lock()
+	defer s.patrolMu.Unlock()
+	resp := map[string]any{
+		"running": s.patrolCancel != nil,
+		"devices": s.patrolDevices,
+	}
+	if s.patrolInterval > 0 {
+		resp["interval_minutes"] = int(s.patrolInterval / time.Minute)
+	}
+	if !s.patrolLastRun.IsZero() {
+		resp["last_run"] = s.patrolLastRun.Format("2006-01-02 15:04:05")
+	}
+	jsonResponse(w, http.StatusOK, resp)
+}
+
+// patrolStop 停止定时巡检循环，返回是否确有计划在运行。
+func (s *Server) patrolStop() bool {
+	s.patrolMu.Lock()
+	cancel := s.patrolCancel
+	s.patrolCancel = nil
+	s.patrolInterval = 0
+	s.patrolMu.Unlock()
+	if cancel != nil {
+		cancel()
+		return true
+	}
+	return false
 }
 
 // handleSelftest 本机回环自检。
