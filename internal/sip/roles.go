@@ -402,6 +402,9 @@ func (r *DeviceSideRole) Session(deviceID string) (RegisterSession, bool) {
 // ServerID 返回服务器编码。
 func (r *DeviceSideRole) ServerID() string { return r.cfg.ServerID }
 
+// Password 返回平台鉴权密码（级联体检中虚拟下级需以相同密码注册）。
+func (r *DeviceSideRole) Password() string { return r.cfg.Password }
+
 // LocalPort 返回实际监听端口（UDP）。
 func (r *DeviceSideRole) LocalPort() int {
 	if r.udp != nil {

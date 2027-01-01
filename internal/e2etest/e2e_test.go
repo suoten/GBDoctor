@@ -17,7 +17,7 @@ import (
 )
 
 // TestE2EFullCheckup 端到端全链路体检测试。
-// 模拟上级平台 ↔ 模拟摄像头，覆盖所有 12 个环节：
+// 模拟上级平台 ↔ 模拟摄像头，覆盖所有 13 个环节：
 // 注册→保活→目录→点播→RTP→时钟→设备信息→PTZ→报警→录像→语音对讲→2022新标
 func TestE2EFullCheckup(t *testing.T) {
 	// === 1. 启动模拟上级平台 ===
@@ -225,9 +225,18 @@ deadline:
 	t.Logf("证据数: %d", reportData.EvidenceCount)
 	t.Logf("规则数: %d", reportData.RuleCount)
 
-	// 验证环节数量（12 个环节）
-	if len(reportData.Stages) != 12 {
-		t.Errorf("环节数 = %d, want 12", len(reportData.Stages))
+	// 验证环节数量（13 个环节：V1.4 新增级联）
+	if len(reportData.Stages) != 13 {
+		t.Errorf("环节数 = %d, want 13", len(reportData.Stages))
+	}
+
+	// 验证级联环节通过（虚拟下级平台注册 → 心跳 → 目录透传）
+	if reportData.Stages[12].Skipped {
+		t.Errorf("级联环节不应被跳过")
+	} else if !reportData.Stages[12].Passed {
+		t.Errorf("级联环节应通过: %s", strings.Join(reportData.Stages[12].Facts, "; "))
+	} else {
+		t.Logf("✅ 级联环节: %s", strings.Join(reportData.Stages[12].Facts, "; "))
 	}
 
 	// 验证注册环节通过

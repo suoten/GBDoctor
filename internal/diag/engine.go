@@ -1200,15 +1200,27 @@ func (e *Engine) checkCascade() *StageResult {
 	// 虚拟下级平台编码：类型位（第 11-13 位）改为 200
 	virtualID := e.cfg.DeviceID[:10] + "200" + e.cfg.DeviceID[13:]
 
+	// 密码优先用体检配置，未配置时回落到模拟平台的鉴权密码
+	// （Web/默认场景 CheckConfig.Password 为空，虚拟下级需以平台密码通过 Digest）
+	password := e.cfg.Password
+	if password == "" {
+		password = e.role.Password()
+	}
+
 	cam := sip.NewCameraSideRole(sip.CameraConfig{
 		ServerAddr: fmt.Sprintf("127.0.0.1:%d", e.role.LocalPort()),
 		ServerID:   e.role.ServerID(),
 		DeviceID:   virtualID,
-		Password:   e.cfg.Password,
+		Password:   password,
 		Transport:  "udp",
 		Timeout:    5 * time.Second,
 	})
 	defer cam.Close()
+
+	// 启动入站监听器：自动应答上级发来的目录/设备信息查询（否则目录查询超时）
+	if ln := cam.StartListener(); ln != nil {
+		defer ln.Stop()
+	}
 
 	registerOK := false
 	// 1. 级联注册（Digest 鉴权由 CameraSideRole 内部完成 401 重试）
